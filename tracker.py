@@ -2,9 +2,9 @@
 tracker.py: 專業級綠色豆袋追蹤模組 (iPad 慢動作記憶體優化 + 抗背景干擾升級版)
 - 自動擴展橫向視野
 - 針對 iPad 120/240 FPS 慢動作影片實施動態抽樣，徹底根絕 OOM 伺服器崩潰
-- 雙重綠色遮罩 (HSV + BGR 綠色主導色差)，兼容深綠、鮮綠與低飽和度淺灰綠
+- 雙重綠色遮罩 (HSV + BGR 綠色主導色差)，兼容深綠、鮮綠與淺灰綠，同時過濾深灰螢幕/陰影偏色
 - 使用 RGB 三通道色差建立動態遮罩，即使物體與木檯/背景亮度相近仍能精準識別郁動
-- 結合面積與高度加權選出最高分飛行錨點，防止螢幕反光或微小雜訊搶走追蹤目標
+- 結合面積、綠色純度 (mean_greenness) 與高度加權選出錨點，防止反光或微小雜訊搶走目標
 """
 
 import cv2
@@ -18,10 +18,10 @@ class BeanbagTracker:
         self.max_radius = max_radius
 
     def _build_green_mask(self, frame_resized):
-        """建立綠色雙重遮罩 (兼容深森林綠、鮮綠及低飽和度淺灰綠)"""
+        """建立綠色雙重遮罩 (兼容深綠、鮮綠與淺灰綠，同時過濾深灰螢幕/陰影偏色)"""
         hsv = cv2.cvtColor(frame_resized, cv2.COLOR_BGR2HSV)
         green_hsv_mask = cv2.inRange(
-            hsv, np.array([30, 18, 22]), np.array([95, 255, 248])
+            hsv, np.array([30, 28, 28]), np.array([95, 255, 248])
         )
 
         b_ch = frame_resized[:, :, 0].astype(np.int16)
@@ -29,9 +29,9 @@ class BeanbagTracker:
         r_ch = frame_resized[:, :, 2].astype(np.int16)
 
         chroma_mask = (
-            (g_ch - r_ch >= 5)
-            & (g_ch - b_ch >= 3)
-            & (g_ch > 25)
+            (g_ch - r_ch >= 8)
+            & (g_ch - b_ch >= 6)
+            & (g_ch > 30)
         ).astype(np.uint8) * 255
 
         combined_mask = cv2.bitwise_and(green_hsv_mask, chroma_mask)
@@ -123,7 +123,7 @@ class BeanbagTracker:
                 "valid": np.array([])
             }
 
-        # Pass 2: 用 RGB 三通道中位數背景計算彩色動態遮罩 (防止綠物件與木檯灰階亮度相同時漏判郁動)
+        # Pass 2: 用 RGB 三通道中位數背景計算彩色動態遮罩
         bg_sample_step = max(1, n // 20)
         bg_rgb = np.median(
             np.stack(frames[::bg_sample_step], axis=0), axis=0
@@ -161,11 +161,19 @@ class BeanbagTracker:
                     np.count_nonzero(cv2.bitwise_and(roi_green, roi_motion))
                 ) / green_px
 
-                frame_cands.append((cx, cy, r, area, motion_ratio, (x0, y0, bw, bh)))
+                # 計算輪廓內平均「綠色純度」(G - max(R, B))，防止微偏綠嘅深灰/螢幕搶走鮮綠目標
+                roi_rgb = frames[i][y0:y0 + bh, x0:x0 + bw]
+                r_roi = roi_rgb[:, :, 0].astype(np.int16)
+                g_roi = roi_rgb[:, :, 1].astype(np.int16)
+                b_roi = roi_rgb[:, :, 2].astype(np.int16)
+                green_excess = np.maximum(0, g_roi - np.maximum(r_roi, b_roi))
+                mask_bool = roi_green > 0
+                mean_greenness = float(np.mean(green_excess[mask_bool])) if np.any(mask_bool) else 0.0
 
-                # 面積與高度綜合評分：確保微小雜訊無法靠位置高搶走大面積綠物件嘅錨點
+                frame_cands.append((cx, cy, r, area, motion_ratio, mean_greenness, (x0, y0, bw, bh)))
+
                 altitude_bonus = (target_h - cy) / float(target_h)
-                anchor_score = area * (1.0 + altitude_bonus * 2.0)
+                anchor_score = area * max(1.0, mean_greenness) * (1.0 + altitude_bonus * 2.0)
 
                 if area >= 50 and motion_ratio > 0.35:
                     if best_strict is None or anchor_score > best_strict[0]:
@@ -212,7 +220,7 @@ class BeanbagTracker:
             for i in range(n):
                 kept = []
                 for c in raw_contours_per_frame[i]:
-                    cx, cy, r, area, motion_ratio, (x0, y0, bw, bh) = c
+                    cx, cy, r, area, motion_ratio, mean_greenness, (x0, y0, bw, bh) = c
                     roi_green = green_masks[i][y0:y0 + bh, x0:x0 + bw]
                     roi_static = static_bg_mask[y0:y0 + bh, x0:x0 + bw]
                     green_px = max(1, int(np.count_nonzero(roi_green)))
@@ -221,7 +229,7 @@ class BeanbagTracker:
                     ) / green_px
 
                     if static_overlap <= 0.45:
-                        kept.append((cx, cy, r, area, motion_ratio))
+                        kept.append((cx, cy, r, area, motion_ratio, mean_greenness))
                 filtered_candidates.append(kept)
 
             # Pass 3: 由錨點向前後雙向追蹤 (自動適應橫向及直向影片寬度)
@@ -278,7 +286,7 @@ class BeanbagTracker:
                 if raw_contours_per_frame[i]:
                     best = max(
                         raw_contours_per_frame[i],
-                        key=lambda c: c[3] * (1.0 + ((target_h - c[1]) / float(target_h)) * 3.0)
+                        key=lambda c: c[3] * max(1.0, c[5]) * (1.0 + ((target_h - c[1]) / float(target_h)) * 3.0)
                     )
                     xs[i], ys[i], radii[i] = best[0], best[1], best[2]
                     valids[i] = True
