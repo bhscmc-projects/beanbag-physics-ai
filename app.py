@@ -4,13 +4,13 @@ app.py: 中一科學「實驗 5.2：研究向上拋豆袋的勢能與動能」
 - 播放按鈕容器設定 overflow: visible，完整顯示圓角方形與金色光暈，絕不裁切
 - 單一 key 按鈕架構，無幽靈按鈕堆疊
 - 預設第 0 幀、左側欄常駐展開、圖示絕對居中
+- 使用 @st.fragment(run_every=...) + 關閉 stale 淡化 + 影格快取，零雙影、零閃爍流暢播放
 """
 
 import os
 import io
 import base64
 import tempfile
-import time
 import cv2
 import numpy as np
 import streamlit as st
@@ -29,6 +29,7 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
+
 # 輔助函式：安全注入純 HTML/CSS
 def render_html(html_str: str):
     clean_lines = [line.strip() for line in html_str.splitlines() if line.strip()]
@@ -41,6 +42,14 @@ render_html("""
 /* 全局基底字體 */
 html, body, [class*="css"] {
     font-size: 1.05rem !important;
+}
+
+/* 關閉 Streamlit 更新/Fragment 重跑時的半透明淡化動畫，徹底消除逐幀閃爍 */
+[data-stale="true"],
+[stale-data="true"],
+[data-testid="stVerticalBlock"] [data-stale="true"] {
+    opacity: 1 !important;
+    transition: none !important;
 }
 
 /* 隱藏頂部彩虹裝飾條與多餘部署按鈕 */
@@ -267,6 +276,27 @@ div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]) > div:firs
     text-indent: 2px !important;
 }
 
+/* 暫停狀態 (type="secondary") 使用純 CSS 繪製雙豎線，免去動態注入 <style> 造成閃爍 */
+.st-key-btn_play_toggle button[data-testid="stBaseButton-secondary"] *,
+.st-key-btn_play_toggle button[kind="secondary"] * {
+    display: none !important;
+    visibility: hidden !important;
+}
+.st-key-btn_play_toggle button[data-testid="stBaseButton-secondary"]::after,
+.st-key-btn_play_toggle button[kind="secondary"]::after {
+    content: "" !important;
+    position: absolute !important;
+    top: 50% !important;
+    left: 50% !important;
+    transform: translate(-50%, -50%) !important;
+    width: 14px !important;
+    height: 18px !important;
+    border-left: 5px solid #ffffff !important;
+    border-right: 5px solid #ffffff !important;
+    box-sizing: border-box !important;
+    pointer-events: none !important;
+}
+
 /* ---------------- 紅色滑桿 ---------------- */
 div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]) {
     align-items: center !important;
@@ -400,7 +430,7 @@ div[data-testid="stSlider"] [role="slider"] {
 # ---------------- 側邊欄：唯一的影片上傳介面 ----------------
 st.sidebar.title("📁 實驗影片上傳")
 uploaded_file = st.sidebar.file_uploader(
-    "請上傳 iPad 拍攝的慢動作影片 (.MOV / .MP4)", 
+    "請上傳 iPad 拍攝的慢動作影片 (.MOV / .MP4)",
     type=["mov", "mp4"]
 )
 
@@ -410,7 +440,11 @@ render_html('<div class="sub-caption">中一科學單元五：能量轉換與守
 
 # ---------------- 未上傳時的主頁面 (極簡乾淨單行指引) ----------------
 if uploaded_file is None:
-    for k in ["cached_frames", "cached_fps", "cached_trajectory", "cached_smoothed_y", "cached_physics_data", "cached_file_id", "video_frame"]:
+    for k in [
+        "cached_frames", "cached_fps", "cached_trajectory",
+        "cached_smoothed_y", "cached_physics_data", "cached_file_id",
+        "cached_annotated_b64", "video_frame"
+    ]:
         if k in st.session_state:
             del st.session_state[k]
 
@@ -430,7 +464,10 @@ video_bytes = uploaded_file.getvalue()
 
 # ---------------- 分析影片 (僅在更換新影片時執行一次) ----------------
 if "cached_file_id" not in st.session_state or st.session_state.cached_file_id != file_id:
-    for k in ["cached_frames", "cached_fps", "cached_trajectory", "cached_smoothed_y", "cached_physics_data"]:
+    for k in [
+        "cached_frames", "cached_fps", "cached_trajectory",
+        "cached_smoothed_y", "cached_physics_data", "cached_annotated_b64"
+    ]:
         if k in st.session_state:
             del st.session_state[k]
     import gc
@@ -468,6 +505,7 @@ if "cached_file_id" not in st.session_state or st.session_state.cached_file_id !
         st.session_state.cached_trajectory = trajectory
         st.session_state.cached_smoothed_y = smoothed_y
         st.session_state.cached_physics_data = physics_data
+        st.session_state.cached_annotated_b64 = {}
         st.session_state.cached_file_id = file_id
         # 新上傳影片固定由第 0 幀開始
         st.session_state.video_frame = 0
@@ -480,10 +518,47 @@ trajectory = st.session_state.cached_trajectory
 smoothed_y = st.session_state.cached_smoothed_y
 physics_data = st.session_state.cached_physics_data
 
+if "cached_annotated_b64" not in st.session_state:
+    st.session_state.cached_annotated_b64 = {}
+
 total_frames = len(frames)
 start_f = physics_data["start_f"]
 apex_f = physics_data["apex_f"]
 end_f = physics_data["end_f"]
+
+
+def get_frame_b64(f_idx: int) -> str:
+    """繪製標記並快取 Base64 JPEG，避免重複編碼與播放卡頓"""
+    cache = st.session_state.cached_annotated_b64
+    if f_idx in cache:
+        return cache[f_idx]
+
+    curr_frame_rgb = frames[f_idx].copy()
+    pil_img = Image.fromarray(curr_frame_rgb)
+    draw = ImageDraw.Draw(pil_img)
+
+    cx = int(trajectory["x"][f_idx])
+    cy = int(smoothed_y[f_idx])
+    r = int(trajectory["radius"][f_idx]) if trajectory["radius"][f_idx] > 0 else 24
+
+    draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], outline="#00ffff", width=4)
+
+    cur_speed = physics_data["speed_pct"][f_idx]
+    arrow_len = int((cur_speed / 100.0) * 80)
+    if start_f <= f_idx < apex_f and arrow_len > 8:
+        draw.line([(cx, cy), (cx, cy - arrow_len)], fill="#3b82f6", width=5)
+        draw.polygon([(cx, cy - arrow_len - 8), (cx - 8, cy - arrow_len + 4), (cx + 8, cy - arrow_len + 4)], fill="#3b82f6")
+    elif apex_f < f_idx <= end_f and arrow_len > 8:
+        draw.line([(cx, cy), (cx, cy + arrow_len)], fill="#3b82f6", width=5)
+        draw.polygon([(cx, cy + arrow_len + 8), (cx - 8, cy + arrow_len - 4), (cx + 8, cy + arrow_len - 4)], fill="#3b82f6")
+    elif f_idx == apex_f:
+        draw.ellipse([(cx - 10, cy - 10), (cx + 10, cy + 10)], fill="#eab308")
+
+    buffered = io.BytesIO()
+    pil_img.save(buffered, format="JPEG", quality=78)
+    b64 = base64.b64encode(buffered.getvalue()).decode()
+    cache[f_idx] = b64
+    return b64
 
 
 # ---------------- 播放狀態與控制函式 ----------------
@@ -493,33 +568,29 @@ if "video_frame" not in st.session_state or st.session_state.video_frame >= tota
 if "is_playing" not in st.session_state:
     st.session_state.is_playing = False
 
+
 def jump_to_frame(target_frame):
     st.session_state.video_frame = int(target_frame)
     st.session_state.is_playing = False
 
+
 def step_frame(step_amount):
     st.session_state.video_frame = max(0, min(total_frames - 1, st.session_state.video_frame + step_amount))
     st.session_state.is_playing = False
+
 
 def start_playback():
     if st.session_state.video_frame >= total_frames - 1:
         st.session_state.video_frame = 0
     st.session_state.is_playing = True
 
+
 def stop_playback():
     st.session_state.is_playing = False
 
+
 def on_slider_change():
     st.session_state.is_playing = False
-
-
-# ---------------- 播放推進步進 (必須在 st.slider 呼叫前執行) ----------------
-if st.session_state.is_playing:
-    if st.session_state.video_frame < total_frames - 1:
-        st.session_state.video_frame += 1
-    else:
-        st.session_state.video_frame = total_frames - 1
-        st.session_state.is_playing = False
 
 
 # ---------------- 5 個微調按鈕 ----------------
@@ -536,179 +607,148 @@ with b5:
     st.button("⏭ 接住豆袋", on_click=jump_to_frame, args=(end_f,), use_container_width=True)
 
 
-# ---------------- 播放時間軸與控制按鈕 ----------------
-progress_ratio = float(st.session_state.video_frame) / float(max(1, total_frames - 1))
-progress_ratio = min(1.0, max(0.0, progress_ratio))
+# ---------------- 使用 @st.fragment 驅動流暢播放 (零雙影、零閃爍) ----------------
+active_interval = 0.08 if st.session_state.is_playing else None
 
-# 自適應字體顏色，紅色高亮當前影格
-render_html(
-    f'<div class="play-progress-label">🎥 播放進度：第 <b>{st.session_state.video_frame}</b> / {total_frames - 1} 幀 ({int(progress_ratio * 100)}%) '
-    f'<span class="play-progress-hint">（可直接拖動滑桿跳轉影格）</span></div>'
-)
 
-col_play, col_slider = st.columns([1.1, 15], gap="small")
-with col_play:
+@st.fragment(run_every=active_interval)
+def render_player():
+    # 若剛透過按鈕/滑桿 callback 切換了播放狀態，立即整頁重整以啟用或停止 fragment 定時器
+    if st.session_state.is_playing != (active_interval is not None):
+        st.rerun()
+
+    # 播放推進步進 (必須在 st.slider 呼叫前執行)
     if st.session_state.is_playing:
-        render_html("""
-        <style>
-        .st-key-btn_play_toggle button * {
-            display: none !important;
-            visibility: hidden !important;
-        }
-        .st-key-btn_play_toggle button::after {
-            content: "" !important;
-            position: absolute !important;
-            top: 50% !important;
-            left: 50% !important;
-            transform: translate(-50%, -50%) !important;
-            width: 14px !important;
-            height: 18px !important;
-            border-left: 5px solid #ffffff !important;
-            border-right: 5px solid #ffffff !important;
-            box-sizing: border-box !important;
-            pointer-events: none !important;
-        }
-        </style>
-        """)
-        st.button("⏸", on_click=stop_playback, key="btn_play_toggle", type="primary")
-    else:
-        st.button("▶", on_click=start_playback, key="btn_play_toggle", type="primary")
+        if st.session_state.video_frame < total_frames - 1:
+            st.session_state.video_frame += 1
+        else:
+            st.session_state.video_frame = total_frames - 1
+            st.session_state.is_playing = False
+            st.rerun()
 
-with col_slider:
-    selected_f = st.slider(
-        "影片影格時間軸",
-        min_value=0,
-        max_value=total_frames - 1,
-        key="video_frame",
-        on_change=on_slider_change,
-        label_visibility="collapsed"
-    )
-
-# 當前幀數據
-cur_h = physics_data["Ep"][selected_f]
-cur_speed = physics_data["speed_pct"][selected_f]
-cur_ep = physics_data["Ep"][selected_f]
-cur_ek = physics_data["Ek"][selected_f]
-cur_total = physics_data["Total"][selected_f]
-stage_name, speed_desc, height_desc = get_f1_stage_info(selected_f, start_f, apex_f, end_f)
-total_desc = "保持守恆 (100%)" if cur_total > 5 else "靜止於手中 (0%)"
-
-h_bar_pct = max(0.0, min(100.0, float(cur_h)))
-speed_bar_pct = max(0.0, min(100.0, float(cur_speed)))
-total_bar_pct = max(0.0, min(100.0, float(cur_total)))
-
-
-# ---------------- 1:1 佈局 ----------------
-col_video, col_panel = st.columns([1, 1], gap="medium")
-
-with col_video:
-    curr_frame_rgb = frames[selected_f].copy()
-    pil_img = Image.fromarray(curr_frame_rgb)
-    draw = ImageDraw.Draw(pil_img)
-
-    cx = int(trajectory["x"][selected_f])
-    cy = int(smoothed_y[selected_f])
-    r = int(trajectory["radius"][selected_f]) if trajectory["radius"][selected_f] > 0 else 24
-
-    draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], outline="#00ffff", width=4)
-
-    arrow_len = int((cur_speed / 100.0) * 80)
-    if start_f <= selected_f < apex_f and arrow_len > 8:
-        draw.line([(cx, cy), (cx, cy - arrow_len)], fill="#3b82f6", width=5)
-        draw.polygon([(cx, cy - arrow_len - 8), (cx - 8, cy - arrow_len + 4), (cx + 8, cy - arrow_len + 4)], fill="#3b82f6")
-    elif apex_f < selected_f <= end_f and arrow_len > 8:
-        draw.line([(cx, cy), (cx, cy + arrow_len)], fill="#3b82f6", width=5)
-        draw.polygon([(cx, cy + arrow_len + 8), (cx - 8, cy + arrow_len - 4), (cx + 8, cy + arrow_len - 4)], fill="#3b82f6")
-    elif selected_f == apex_f:
-        draw.ellipse([(cx - 10, cy - 10), (cx + 10, cy + 10)], fill="#eab308")
-
-    buffered = io.BytesIO()
-    pil_img.save(buffered, format="JPEG", quality=80)
-    img_b64 = base64.b64encode(buffered.getvalue()).decode()
+    # 播放時間軸與控制按鈕
+    progress_ratio = float(st.session_state.video_frame) / float(max(1, total_frames - 1))
+    progress_ratio = min(1.0, max(0.0, progress_ratio))
 
     render_html(
-        f'''
-        <div style="display: flex; justify-content: center; width: 100%;">
-            <img src="data:image/jpeg;base64,{img_b64}" 
-                 style="max-height: 560px; width: 100%; object-fit: contain; border-radius: 14px; background-color: #0b1120;" />
-        </div>
-        '''
+        f'<div class="play-progress-label">🎥 播放進度：第 <b>{st.session_state.video_frame}</b> / {total_frames - 1} 幀 ({int(progress_ratio * 100)}%) '
+        f'<span class="play-progress-hint">（可直接拖動滑桿跳轉影格）</span></div>'
     )
 
-with col_panel:
-    render_html(f"""
-    <div class="side-card-compact">
-        <div class="side-item-compact" style="border-left-color: #f43f5e;">
-            <div class="side-row-layout">
-                <div class="side-text-col" style="flex: 1;">
-                    <div class="side-label">📍 運動階段</div>
-                    <div class="side-val-main" style="color: #f8fafc;">{stage_name}</div>
-                </div>
-                <div class="side-badge">第 {selected_f} 幀</div>
+    col_play, col_slider = st.columns([1.1, 15], gap="small")
+    with col_play:
+        if st.session_state.is_playing:
+            st.button("⏸", on_click=stop_playback, key="btn_play_toggle", type="secondary")
+        else:
+            st.button("▶", on_click=start_playback, key="btn_play_toggle", type="primary")
+
+    with col_slider:
+        selected_f = st.slider(
+            "影片影格時間軸",
+            min_value=0,
+            max_value=total_frames - 1,
+            key="video_frame",
+            on_change=on_slider_change,
+            label_visibility="collapsed"
+        )
+
+    # 當前幀數據
+    cur_h = physics_data["Ep"][selected_f]
+    cur_speed = physics_data["speed_pct"][selected_f]
+    cur_total = physics_data["Total"][selected_f]
+    stage_name, speed_desc, height_desc = get_f1_stage_info(selected_f, start_f, apex_f, end_f)
+    total_desc = "保持守恆 (100%)" if cur_total > 5 else "靜止於手中 (0%)"
+
+    h_bar_pct = max(0.0, min(100.0, float(cur_h)))
+    speed_bar_pct = max(0.0, min(100.0, float(cur_speed)))
+    total_bar_pct = max(0.0, min(100.0, float(cur_total)))
+
+    img_b64 = get_frame_b64(selected_f)
+
+    # 1:1 佈局 (不使用 st.empty()，直接渲染完整 HTML，避免先清空再填充造成白閃)
+    col_video, col_panel = st.columns([1, 1], gap="medium")
+
+    with col_video:
+        render_html(
+            f'''
+            <div style="display: flex; justify-content: center; width: 100%;">
+                <img decoding="sync" src="data:image/jpeg;base64,{img_b64}"
+                     style="max-height: 560px; width: 100%; object-fit: contain; border-radius: 14px; background-color: #0b1120;" />
             </div>
-        </div>
-        <div class="side-item-compact" style="border-left-color: #ef4444;">
-            <div class="side-row-layout">
-                <div class="side-text-col">
-                    <div class="side-label">📏 勢能 Ep（高度）</div>
-                    <div class="side-val-main" style="color: #ef4444;">{cur_h:.0f}%</div>
-                    <div class="side-val-sub">{height_desc}</div>
-                </div>
-                <div class="side-bar-col">
-                    <div class="meter-bar-track">
-                        <div class="meter-bar-fill" style="width: {h_bar_pct:.1f}%; background: linear-gradient(90deg, #f87171, #ef4444);"></div>
+            '''
+        )
+
+    with col_panel:
+        render_html(f"""
+        <div class="side-card-compact">
+            <div class="side-item-compact" style="border-left-color: #f43f5e;">
+                <div class="side-row-layout">
+                    <div class="side-text-col" style="flex: 1;">
+                        <div class="side-label">📍 運動階段</div>
+                        <div class="side-val-main" style="color: #f8fafc;">{stage_name}</div>
                     </div>
-                    <div class="meter-bar-scale">
-                        <span>0%</span>
-                        <span>50%</span>
-                        <span>100%</span>
-                    </div>
-                </div>
-            </div>
-        </div>
-        <div class="side-item-compact" style="border-left-color: #3b82f6;">
-            <div class="side-row-layout">
-                <div class="side-text-col">
-                    <div class="side-label">⚡ 動能 Ek（速率）</div>
-                    <div class="side-val-main" style="color: #3b82f6;">{cur_speed:.0f}%</div>
-                    <div class="side-val-sub">{speed_desc}</div>
-                </div>
-                <div class="side-bar-col">
-                    <div class="meter-bar-track">
-                        <div class="meter-bar-fill" style="width: {speed_bar_pct:.1f}%; background: linear-gradient(90deg, #60a5fa, #3b82f6);"></div>
-                    </div>
-                    <div class="meter-bar-scale">
-                        <span>0%</span>
-                        <span>50%</span>
-                        <span>100%</span>
-                    </div>
-                </div>
-            </div>
-        </div>
-        <div class="side-item-compact" style="border-left-color: #10b981;">
-            <div class="side-row-layout">
-                <div class="side-text-col">
-                    <div class="side-label">🔄 總機械能 (Total)</div>
-                    <div class="side-val-main" style="color: #e2e8f0;">{cur_total:.0f}%</div>
-                    <div class="side-val-sub">{total_desc}</div>
-                </div>
-                <div class="side-bar-col">
-                    <div class="meter-bar-track">
-                        <div class="meter-bar-fill" style="width: {total_bar_pct:.1f}%; background: linear-gradient(90deg, #34d399, #10b981);"></div>
-                    </div>
-                    <div class="meter-bar-scale">
-                        <span>0%</span>
-                        <span>50%</span>
-                        <span>100%</span>
-                    </div>
+                    <div class="side-badge">第 {selected_f} 幀</div>
                 </div>
             </div>
+            <div class="side-item-compact" style="border-left-color: #ef4444;">
+                <div class="side-row-layout">
+                    <div class="side-text-col">
+                        <div class="side-label">📏 勢能 Ep（高度）</div>
+                        <div class="side-val-main" style="color: #ef4444;">{cur_h:.0f}%</div>
+                        <div class="side-val-sub">{height_desc}</div>
+                    </div>
+                    <div class="side-bar-col">
+                        <div class="meter-bar-track">
+                            <div class="meter-bar-fill" style="width: {h_bar_pct:.1f}%; background: linear-gradient(90deg, #f87171, #ef4444);"></div>
+                        </div>
+                        <div class="meter-bar-scale">
+                            <span>0%</span>
+                            <span>50%</span>
+                            <span>100%</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="side-item-compact" style="border-left-color: #3b82f6;">
+                <div class="side-row-layout">
+                    <div class="side-text-col">
+                        <div class="side-label">⚡ 動能 Ek（速率）</div>
+                        <div class="side-val-main" style="color: #3b82f6;">{cur_speed:.0f}%</div>
+                        <div class="side-val-sub">{speed_desc}</div>
+                    </div>
+                    <div class="side-bar-col">
+                        <div class="meter-bar-track">
+                            <div class="meter-bar-fill" style="width: {speed_bar_pct:.1f}%; background: linear-gradient(90deg, #60a5fa, #3b82f6);"></div>
+                        </div>
+                        <div class="meter-bar-scale">
+                            <span>0%</span>
+                            <span>50%</span>
+                            <span>100%</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="side-item-compact" style="border-left-color: #10b981;">
+                <div class="side-row-layout">
+                    <div class="side-text-col">
+                        <div class="side-label">🔄 總機械能 (Total)</div>
+                        <div class="side-val-main" style="color: #e2e8f0;">{cur_total:.0f}%</div>
+                        <div class="side-val-sub">{total_desc}</div>
+                    </div>
+                    <div class="side-bar-col">
+                        <div class="meter-bar-track">
+                            <div class="meter-bar-fill" style="width: {total_bar_pct:.1f}%; background: linear-gradient(90deg, #34d399, #10b981);"></div>
+                        </div>
+                        <div class="meter-bar-scale">
+                            <span>0%</span>
+                            <span>50%</span>
+                            <span>100%</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
         </div>
-    </div>
-    """)
+        """)
 
 
-# ---------------- 播放輪詢與定時 ----------------
-if st.session_state.is_playing:
-    time.sleep(0.08)
-    st.rerun()
+render_player()
