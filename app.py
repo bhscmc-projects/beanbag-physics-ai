@@ -306,10 +306,18 @@ div[data-testid="stHorizontalBlock"]:has(.live-red-slider) > div:first-child div
     pointer-events: none !important;
 }
 
-/* ---------------- 紅色滑桿 (暫停與播放時位置、長度、粗細 100% 完全一致) ---------------- */
+/* ---------------- 紅色滑桿 (暫停與播放時位置、長度、粗細、上方數字 100% 完全一致) ---------------- */
 div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]),
 div[data-testid="stHorizontalBlock"]:has(.live-red-slider) {
     align-items: center !important;
+    overflow: visible !important;
+}
+
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]) > div:nth-child(2),
+div[data-testid="stHorizontalBlock"]:has(.live-red-slider) > div:nth-child(2),
+div[data-testid="stElementContainer"]:has(div[data-testid="stSlider"]),
+div[data-testid="stElementContainer"]:has(.live-red-slider) {
+    overflow: visible !important;
 }
 
 div[data-testid="stSlider"] {
@@ -322,6 +330,7 @@ div[data-testid="stSlider"] {
     flex-direction: column !important;
     justify-content: center !important;
     box-sizing: border-box !important;
+    overflow: visible !important;
 }
 
 div[data-testid="stSlider"] [data-testid="stSliderTickBar"] {
@@ -358,6 +367,7 @@ div[data-testid="stMarkdownContainer"]:has(.live-red-slider) {
     margin: 0 !important;
     padding: 0 !important;
     width: 100% !important;
+    overflow: visible !important;
 }
 
 .live-red-slider {
@@ -369,6 +379,7 @@ div[data-testid="stMarkdownContainer"]:has(.live-red-slider) {
     display: flex !important;
     align-items: center !important;
     box-sizing: border-box !important;
+    overflow: visible !important;
 }
 .live-red-slider-track {
     position: relative;
@@ -376,6 +387,7 @@ div[data-testid="stMarkdownContainer"]:has(.live-red-slider) {
     height: 8px;
     background-color: rgba(148, 163, 184, 0.35);
     border-radius: 4px;
+    overflow: visible !important;
 }
 .live-red-slider-fill {
     height: 8px;
@@ -391,6 +403,19 @@ div[data-testid="stMarkdownContainer"]:has(.live-red-slider) {
     border-radius: 50%;
     background-color: #ef4444;
     box-shadow: 0 0 12px rgba(239, 68, 68, 0.85);
+}
+.live-red-slider-value {
+    position: absolute;
+    top: -22px;
+    left: 50%;
+    transform: translateX(-50%);
+    color: #ef4444;
+    font-size: 0.875rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+    white-space: nowrap;
+    pointer-events: none;
 }
 
 /* 側邊數據看板 */
@@ -647,7 +672,9 @@ def render_live_slider(slot, f_idx: int):
         <div class="live-red-slider">
             <div class="live-red-slider-track">
                 <div class="live-red-slider-fill" style="width: {pct:.2f}%;"></div>
-                <div class="live-red-slider-thumb" style="left: {pct:.2f}%;"></div>
+                <div class="live-red-slider-thumb" style="left: {pct:.2f}%;">
+                    <span class="live-red-slider-value">{f_idx}</span>
+                </div>
             </div>
         </div>
         '''
