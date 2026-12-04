@@ -1,10 +1,10 @@
 """
-tracker.py: 專業級綠色豆袋追蹤模組 (iPad 慢動作記憶體優化 + 抗背景干擾升級版)
+tracker.py: 專業級綠色豆袋追蹤模組 (iPad 慢動作記憶體優化 + 抗多豆袋靜止背景干擾版)
 - 自動擴展橫向視野
 - 針對 iPad 120/240 FPS 慢動作影片實施動態抽樣，徹底根絕 OOM 伺服器崩潰
 - 雙重綠色遮罩 (HSV + BGR 綠色主導色差)，兼容深綠、鮮綠與淺灰綠，同時過濾深灰螢幕/陰影偏色
-- 使用 RGB 三通道色差建立動態遮罩，即使物體與木檯/背景亮度相近仍能精準識別郁動
-- 結合面積、綠色純度 (mean_greenness) 與高度加權選出錨點，防止反光或微小雜訊搶走目標
+- 利用全片綠色出現頻率 (green_freq) 直接封鎖長期靜止於檯面的綠色豆袋，徹底防止搶走錨點
+- 結合 RGB 動態遮罩、綠色純度、瞬時性權重與高度選出目標錨點，再雙向追蹤至手部起止點
 """
 
 import cv2
@@ -123,12 +123,19 @@ class BeanbagTracker:
                 "valid": np.array([])
             }
 
+        # Pass 1.5: 統計每個像素喺整條片入面係綠色嘅比例 (靜止檯面豆袋通常 >= 0.70，飛行途中通常 <= 0.25)
+        green_acc = np.zeros((target_h, target_w), dtype=np.float32)
+        for gm in green_masks:
+            green_acc += (gm > 0)
+        green_freq = green_acc / float(n)
+        green_freq = cv2.dilate(green_freq, np.ones((9, 9), np.uint8))
+
         # Pass 2: 用 RGB 三通道中位數背景計算彩色動態遮罩
         bg_sample_step = max(1, n // 20)
         bg_rgb = np.median(
             np.stack(frames[::bg_sample_step], axis=0), axis=0
         ).astype(np.uint8)
-        motion_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        motion_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
         raw_contours_per_frame = []
         best_strict = None   # (score, frame_i, cx, cy, r)
@@ -137,7 +144,7 @@ class BeanbagTracker:
         for i in range(n):
             diff_rgb = cv2.absdiff(frames[i], bg_rgb)
             diff_max = np.max(diff_rgb, axis=2)
-            _, motion_mask = cv2.threshold(diff_max, 22, 255, cv2.THRESH_BINARY)
+            _, motion_mask = cv2.threshold(diff_max, 28, 255, cv2.THRESH_BINARY)
             motion_mask = cv2.dilate(motion_mask, motion_kernel)
 
             contours, _ = cv2.findContours(
@@ -161,25 +168,34 @@ class BeanbagTracker:
                     np.count_nonzero(cv2.bitwise_and(roi_green, roi_motion))
                 ) / green_px
 
-                # 計算輪廓內平均「綠色純度」(G - max(R, B))，防止微偏綠嘅深灰/螢幕搶走鮮綠目標
+                mask_bool = roi_green > 0
+                roi_freq = green_freq[y0:y0 + bh, x0:x0 + bw]
+                static_green_presence = float(np.mean(roi_freq[mask_bool])) if np.any(mask_bool) else 1.0
+
                 roi_rgb = frames[i][y0:y0 + bh, x0:x0 + bw]
                 r_roi = roi_rgb[:, :, 0].astype(np.int16)
                 g_roi = roi_rgb[:, :, 1].astype(np.int16)
                 b_roi = roi_rgb[:, :, 2].astype(np.int16)
                 green_excess = np.maximum(0, g_roi - np.maximum(r_roi, b_roi))
-                mask_bool = roi_green > 0
                 mean_greenness = float(np.mean(green_excess[mask_bool])) if np.any(mask_bool) else 0.0
 
                 frame_cands.append((cx, cy, r, area, motion_ratio, mean_greenness, (x0, y0, bw, bh)))
 
+                # 只允許「非長期靜止」嘅綠色物件競逐錨點，徹底封鎖擺喺檯面嘅靜止豆袋
                 altitude_bonus = (target_h - cy) / float(target_h)
-                anchor_score = area * max(1.0, mean_greenness) * (1.0 + altitude_bonus * 2.0)
+                transient_weight = max(0.05, 1.0 - static_green_presence) ** 2
+                anchor_score = (
+                    area
+                    * max(1.0, mean_greenness)
+                    * transient_weight
+                    * (1.0 + altitude_bonus * 2.5)
+                )
 
-                if area >= 50 and motion_ratio > 0.35:
+                if area >= 50 and motion_ratio > 0.35 and static_green_presence <= 0.50:
                     if best_strict is None or anchor_score > best_strict[0]:
                         best_strict = (anchor_score, i, cx, cy, r)
 
-                if motion_ratio > 0.20:
+                if motion_ratio > 0.20 and static_green_presence <= 0.55:
                     if best_relaxed is None or anchor_score > best_relaxed[0]:
                         best_relaxed = (anchor_score, i, cx, cy, r)
 
@@ -199,7 +215,7 @@ class BeanbagTracker:
             apex_start = max(0, anchor_idx - 2)
             apex_end = min(n, anchor_idx + 3)
             apex_masks = []
-            excl_radius = int(max(60, anchor_r * 2.6))
+            excl_radius = int(max(45, anchor_r * 2.0))
 
             for k in range(apex_start, apex_end):
                 m = green_masks[k].copy()
