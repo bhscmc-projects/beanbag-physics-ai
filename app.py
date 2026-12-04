@@ -449,7 +449,7 @@ if uploaded_file is None:
     for k in [
         "cached_frames", "cached_fps", "cached_trajectory",
         "cached_smoothed_y", "cached_physics_data", "cached_file_id",
-        "cached_annotated_b64", "video_frame"
+        "cached_annotated_b64", "current_frame", "video_slider"
     ]:
         if k in st.session_state:
             del st.session_state[k]
@@ -472,7 +472,8 @@ video_bytes = uploaded_file.getvalue()
 if "cached_file_id" not in st.session_state or st.session_state.cached_file_id != file_id:
     for k in [
         "cached_frames", "cached_fps", "cached_trajectory",
-        "cached_smoothed_y", "cached_physics_data", "cached_annotated_b64"
+        "cached_smoothed_y", "cached_physics_data", "cached_annotated_b64",
+        "current_frame", "video_slider"
     ]:
         if k in st.session_state:
             del st.session_state[k]
@@ -514,7 +515,7 @@ if "cached_file_id" not in st.session_state or st.session_state.cached_file_id !
         st.session_state.cached_annotated_b64 = {}
         st.session_state.cached_file_id = file_id
         # 新上傳影片固定由第 0 幀開始
-        st.session_state.video_frame = 0
+        st.session_state.current_frame = 0
         st.session_state.is_playing = False
 
 # 讀取快取數據
@@ -674,26 +675,26 @@ def render_panel(slot, f_idx: int):
 
 
 # ---------------- 播放狀態與控制函式 ----------------
-if "video_frame" not in st.session_state or st.session_state.video_frame >= total_frames:
-    st.session_state.video_frame = 0
+if "current_frame" not in st.session_state or st.session_state.current_frame >= total_frames:
+    st.session_state.current_frame = 0
 
 if "is_playing" not in st.session_state:
     st.session_state.is_playing = False
 
 
 def jump_to_frame(target_frame):
-    st.session_state.video_frame = int(target_frame)
+    st.session_state.current_frame = int(target_frame)
     st.session_state.is_playing = False
 
 
 def step_frame(step_amount):
-    st.session_state.video_frame = max(0, min(total_frames - 1, st.session_state.video_frame + step_amount))
+    st.session_state.current_frame = max(0, min(total_frames - 1, st.session_state.current_frame + step_amount))
     st.session_state.is_playing = False
 
 
 def start_playback():
-    if st.session_state.video_frame >= total_frames - 1:
-        st.session_state.video_frame = 0
+    if st.session_state.current_frame >= total_frames - 1:
+        st.session_state.current_frame = 0
     st.session_state.is_playing = True
 
 
@@ -702,6 +703,7 @@ def stop_playback():
 
 
 def on_slider_change():
+    st.session_state.current_frame = int(st.session_state.video_slider)
     st.session_state.is_playing = False
 
 
@@ -719,9 +721,12 @@ with b5:
     st.button("⏭ 接住豆袋", on_click=jump_to_frame, args=(end_f,), use_container_width=True)
 
 
-# ---------------- 固定槽位佈局 (絕不喺迴圈入面重新建立 widget 或 call st.rerun()) ----------------
+# ---------------- 固定槽位佈局 ----------------
 progress_slot = st.empty()
-render_progress(progress_slot, st.session_state.video_frame)
+render_progress(progress_slot, st.session_state.current_frame)
+
+# 在繪製 st.slider 之前同步數值，避免 StreamlitWidgetAlreadyInstantiatedError
+st.session_state.video_slider = st.session_state.current_frame
 
 col_play, col_slider = st.columns([1.1, 15], gap="small")
 with col_play:
@@ -735,7 +740,7 @@ with col_slider:
         "影片影格時間軸",
         min_value=0,
         max_value=total_frames - 1,
-        key="video_frame",
+        key="video_slider",
         on_change=on_slider_change,
         label_visibility="collapsed"
     )
@@ -752,10 +757,10 @@ with col_panel:
 
 # ---------------- 單次迴圈原地推播播放 (安全、零白屏、零雙影) ----------------
 if st.session_state.is_playing:
-    while st.session_state.is_playing and st.session_state.video_frame < total_frames - 1:
+    while st.session_state.is_playing and st.session_state.current_frame < total_frames - 1:
         time.sleep(0.10)
-        st.session_state.video_frame += 1
-        cur_f = st.session_state.video_frame
+        st.session_state.current_frame += 1
+        cur_f = st.session_state.current_frame
         render_progress(progress_slot, cur_f)
         render_video(video_slot, cur_f)
         render_panel(panel_slot, cur_f)
