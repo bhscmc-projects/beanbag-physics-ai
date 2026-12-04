@@ -2,9 +2,9 @@
 tracker.py: 專業級綠色豆袋追蹤模組 (iPad 慢動作記憶體優化 + 抗背景干擾升級版)
 - 自動擴展橫向視野
 - 針對 iPad 120/240 FPS 慢動作影片實施動態抽樣，徹底根絕 OOM 伺服器崩潰
-- 雙重綠色遮罩 (HSV + BGR 綠色主導色差)，兼容深綠與低飽和度淺灰綠豆袋
-- 利用最高點飛行幀建立「靜態綠色背景遮罩」，直接剔除檯面/前景所有靜止綠色豆袋
-- 加入速度預測與橫向懲罰，確保起手前至接住後全程緊鎖手中豆袋
+- 雙重綠色遮罩 (HSV + BGR 綠色主導色差)，兼容深綠、鮮綠與低飽和度淺灰綠
+- 使用 RGB 三通道色差建立動態遮罩，即使物體與木檯/背景亮度相近仍能精準識別郁動
+- 結合面積與高度加權選出最高分飛行錨點，防止螢幕反光或微小雜訊搶走追蹤目標
 """
 
 import cv2
@@ -18,7 +18,7 @@ class BeanbagTracker:
         self.max_radius = max_radius
 
     def _build_green_mask(self, frame_resized):
-        """建立綠色雙重遮罩 (兼容深森林綠及低飽和度淺灰綠)"""
+        """建立綠色雙重遮罩 (兼容深森林綠、鮮綠及低飽和度淺灰綠)"""
         hsv = cv2.cvtColor(frame_resized, cv2.COLOR_BGR2HSV)
         green_hsv_mask = cv2.inRange(
             hsv, np.array([30, 18, 22]), np.array([95, 255, 248])
@@ -87,12 +87,11 @@ class BeanbagTracker:
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
         frames = []
-        gray_frames = []
         green_masks = []
         frame_idx = 0
         target_w, target_h = 270, 480
 
-        # Pass 1: 讀取並縮放影格，建立灰階圖與綠色遮罩
+        # Pass 1: 讀取並縮放影格，建立 RGB 影格與綠色遮罩
         while cap.isOpened():
             ret, frame = cap.read()
             if not ret:
@@ -111,7 +110,6 @@ class BeanbagTracker:
             frame_resized = cv2.resize(cropped_frame, (target_w, target_h))
 
             frames.append(cv2.cvtColor(frame_resized, cv2.COLOR_BGR2RGB))
-            gray_frames.append(cv2.cvtColor(frame_resized, cv2.COLOR_BGR2GRAY))
             green_masks.append(self._build_green_mask(frame_resized))
 
         cap.release()
@@ -125,22 +123,21 @@ class BeanbagTracker:
                 "valid": np.array([])
             }
 
-        # Pass 2: 利用中位數背景搵出最高點飛行錨點
+        # Pass 2: 用 RGB 三通道中位數背景計算彩色動態遮罩 (防止綠物件與木檯灰階亮度相同時漏判郁動)
         bg_sample_step = max(1, n // 20)
-        bg_gray = np.median(
-            np.stack(gray_frames[::bg_sample_step], axis=0), axis=0
+        bg_rgb = np.median(
+            np.stack(frames[::bg_sample_step], axis=0), axis=0
         ).astype(np.uint8)
         motion_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 
         raw_contours_per_frame = []
-        strict_anchor_idx = None
-        best_strict_y = float("inf")
-        relaxed_anchor_idx = None
-        best_relaxed_y = float("inf")
+        best_strict = None   # (score, frame_i, cx, cy, r)
+        best_relaxed = None  # (score, frame_i, cx, cy, r)
 
         for i in range(n):
-            diff = cv2.absdiff(gray_frames[i], bg_gray)
-            _, motion_mask = cv2.threshold(diff, 18, 255, cv2.THRESH_BINARY)
+            diff_rgb = cv2.absdiff(frames[i], bg_rgb)
+            diff_max = np.max(diff_rgb, axis=2)
+            _, motion_mask = cv2.threshold(diff_max, 22, 255, cv2.THRESH_BINARY)
             motion_mask = cv2.dilate(motion_mask, motion_kernel)
 
             contours, _ = cv2.findContours(
@@ -166,13 +163,17 @@ class BeanbagTracker:
 
                 frame_cands.append((cx, cy, r, area, motion_ratio, (x0, y0, bw, bh)))
 
-                if area >= 50 and motion_ratio > 0.35 and cy < best_strict_y:
-                    best_strict_y = cy
-                    strict_anchor_idx = i
+                # 面積與高度綜合評分：確保微小雜訊無法靠位置高搶走大面積綠物件嘅錨點
+                altitude_bonus = (target_h - cy) / float(target_h)
+                anchor_score = area * (1.0 + altitude_bonus * 2.0)
 
-                if motion_ratio > 0.20 and cy < best_relaxed_y:
-                    best_relaxed_y = cy
-                    relaxed_anchor_idx = i
+                if area >= 50 and motion_ratio > 0.35:
+                    if best_strict is None or anchor_score > best_strict[0]:
+                        best_strict = (anchor_score, i, cx, cy, r)
+
+                if motion_ratio > 0.20:
+                    if best_relaxed is None or anchor_score > best_relaxed[0]:
+                        best_relaxed = (anchor_score, i, cx, cy, r)
 
             raw_contours_per_frame.append(frame_cands)
 
@@ -181,20 +182,12 @@ class BeanbagTracker:
         radii = np.zeros(n, dtype=np.float32)
         valids = np.zeros(n, dtype=bool)
 
-        anchor_idx = strict_anchor_idx if strict_anchor_idx is not None else relaxed_anchor_idx
-        anchor_motion_thresh = 0.35 if strict_anchor_idx is not None else 0.20
-        anchor_min_area = 50 if strict_anchor_idx is not None else 30
+        chosen_anchor = best_strict if best_strict is not None else best_relaxed
 
-        if anchor_idx is not None:
-            moving_cands = [
-                c for c in raw_contours_per_frame[anchor_idx]
-                if c[3] >= anchor_min_area and c[4] > anchor_motion_thresh
-            ]
-            anchor = min(moving_cands, key=lambda c: c[1])
-            anchor_x, anchor_y, anchor_r = anchor[0], anchor[1], anchor[2]
+        if chosen_anchor is not None:
+            _, anchor_idx, anchor_x, anchor_y, anchor_r = chosen_anchor
 
-            # Pass 2.5: 建立「靜態背景綠色遮罩」
-            # 最高點嗰幾幀入面，目標豆袋飛咗上半空，仲留喺低處唔郁嘅綠色全部都係背景干擾
+            # Pass 2.5: 建立「靜態背景綠色遮罩」剔除檯面/螢幕靜止綠色干擾
             apex_start = max(0, anchor_idx - 2)
             apex_end = min(n, anchor_idx + 3)
             apex_masks = []
@@ -202,23 +195,19 @@ class BeanbagTracker:
 
             for k in range(apex_start, apex_end):
                 m = green_masks[k].copy()
-                # 挖走飛行中嘅目標豆袋區域
                 cv2.circle(m, (int(anchor_x), int(anchor_y)), excl_radius, 0, -1)
                 apex_masks.append(m)
 
             if len(apex_masks) >= 2:
-                # 喺最高點窗內至少出現一半幀數嘅靜止綠色先視為背景豆袋
                 static_bg_mask = (
                     np.mean(np.stack(apex_masks, axis=0), axis=0) >= 127.0
                 ).astype(np.uint8) * 255
             else:
                 static_bg_mask = apex_masks[0]
 
-            # 適度膨脹 4px 抵銷手持微震
             bg_dilate_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
             static_bg_mask = cv2.dilate(static_bg_mask, bg_dilate_kernel)
 
-            # 過濾每一幀嘅候選物件，剔除重疊靜態背景遮罩 > 45% 嘅檯面豆袋
             filtered_candidates = []
             for i in range(n):
                 kept = []
@@ -235,11 +224,13 @@ class BeanbagTracker:
                         kept.append((cx, cy, r, area, motion_ratio))
                 filtered_candidates.append(kept)
 
-            # Pass 3: 由最高點向前後雙向追蹤，結合速度預測與橫向偏差懲罰
+            # Pass 3: 由錨點向前後雙向追蹤 (自動適應橫向及直向影片寬度)
             xs[anchor_idx] = anchor_x
             ys[anchor_idx] = anchor_y
             radii[anchor_idx] = anchor_r
             valids[anchor_idx] = True
+
+            base_dx = max(45.0, float(target_w) * 0.12)
 
             def _step_track(indices):
                 last_x, last_y = float(anchor_x), float(anchor_y)
@@ -248,12 +239,11 @@ class BeanbagTracker:
 
                 for idx in indices:
                     cands = filtered_candidates[idx]
-                    # 用速度外推預計下一幀位置 (有 miss 時逐漸減衰速度)
                     decay = 0.6 ** missed
                     pred_x = last_x + vx * decay
                     pred_y = last_y + vy * decay
 
-                    max_dx = 38.0 + missed * 10.0
+                    max_dx = base_dx + missed * 12.0
                     max_dy = 75.0 * min(2.5, 1.0 + missed * 0.45)
 
                     nearby = [
@@ -262,7 +252,6 @@ class BeanbagTracker:
                     ]
 
                     if nearby:
-                        # 橫向距離加倍懲罰，防止跳去隔離物件；同時優先揀接近預測點嘅目標
                         best = min(
                             nearby,
                             key=lambda c: np.hypot(2.0 * (c[0] - pred_x), (c[1] - pred_y))
@@ -282,10 +271,9 @@ class BeanbagTracker:
                     else:
                         missed += 1
 
-            _step_track(range(anchor_idx - 1, -1, -1))  # 最高點 -> 第 0 幀
-            _step_track(range(anchor_idx + 1, n))       # 最高點 -> 最後一幀
+            _step_track(range(anchor_idx - 1, -1, -1))
+            _step_track(range(anchor_idx + 1, n))
         else:
-            # 退回方案：若成條片完全靜止無郁動
             for i in range(n):
                 if raw_contours_per_frame[i]:
                     best = max(
