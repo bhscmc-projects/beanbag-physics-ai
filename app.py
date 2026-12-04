@@ -306,27 +306,43 @@ div[data-testid="stHorizontalBlock"]:has(.live-red-slider) > div:first-child div
     pointer-events: none !important;
 }
 
-/* ---------------- 紅色滑桿 (暫停時可拖動 + 播放時即時同步紅色進度條) ---------------- */
+/* ---------------- 紅色滑桿 (暫停與播放時位置、長度、粗細 100% 完全一致) ---------------- */
 div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]),
 div[data-testid="stHorizontalBlock"]:has(.live-red-slider) {
     align-items: center !important;
 }
 
 div[data-testid="stSlider"] {
-    padding-top: 0px !important;
-    margin-top: -6px !important;
-    margin-left: 20px !important;
-    padding-left: 2px !important;
+    height: 48px !important;
+    min-height: 48px !important;
+    margin: 0 0 0 20px !important;
+    padding: 0 !important;
+    width: calc(100% - 20px) !important;
     display: flex !important;
     flex-direction: column !important;
     justify-content: center !important;
+    box-sizing: border-box !important;
+}
+
+div[data-testid="stSlider"] [data-testid="stSliderTickBar"] {
+    display: none !important;
+}
+
+div[data-testid="stSlider"] div[data-baseweb="slider"] {
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
 }
 
 div[data-testid="stSlider"] div[data-baseweb="slider"] > div:first-child {
-    height: 8px !important;
-    border-radius: 4px !important;
+    padding-top: 0px !important;
+    padding-bottom: 0px !important;
+    height: 28px !important;
+    display: flex !important;
+    align-items: center !important;
 }
-div[data-testid="stSlider"] div[data-baseweb="slider"] > div > div {
+
+div[data-testid="stSlider"] div[data-baseweb="slider"] > div:first-child > div {
     height: 8px !important;
     border-radius: 4px !important;
 }
@@ -334,17 +350,25 @@ div[data-testid="stSlider"] div[data-baseweb="slider"] > div > div {
 div[data-testid="stSlider"] [role="slider"] {
     width: 20px !important;
     height: 20px !important;
-    box-shadow: 0 0 12px rgba(239, 68, 68, 0.8) !important;
+    background-color: #ef4444 !important;
+    box-shadow: 0 0 12px rgba(239, 68, 68, 0.85) !important;
+}
+
+div[data-testid="stMarkdownContainer"]:has(.live-red-slider) {
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
 }
 
 .live-red-slider {
-    margin-left: 20px;
-    padding-left: 2px;
-    height: 28px;
-    display: flex;
-    align-items: center;
-    width: calc(100% - 22px);
-    box-sizing: border-box;
+    height: 48px !important;
+    min-height: 48px !important;
+    margin: 0 0 0 20px !important;
+    padding: 0 !important;
+    width: calc(100% - 20px) !important;
+    display: flex !important;
+    align-items: center !important;
+    box-sizing: border-box !important;
 }
 .live-red-slider-track {
     position: relative;
