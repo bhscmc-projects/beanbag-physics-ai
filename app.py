@@ -4,7 +4,7 @@ app.py: 中一科學「實驗 5.2：研究向上拋豆袋的勢能與動能」
 - 播放按鈕容器設定 overflow: visible，完整顯示圓角方形與金色光暈，絕不裁切
 - 單一 key 按鈕架構，無幽靈按鈕堆疊
 - 預設第 0 幀、左側欄常駐展開、圖示絕對居中
-- 採用固定 st.empty() 槽位 + 單次 while 迴圈原地更新影格，徹底消除雙影、閃爍與雲端白屏問題
+- 採用固定 st.empty() 槽位 + 單次 while 迴圈原地更新影格與紅色進度條，徹底消除雙影、閃爍、雲端白屏及進度條卡在 0 的問題
 """
 
 import os
@@ -221,7 +221,8 @@ div[data-testid="stButton"] button p {
 }
 
 /* ---------------- 播放 / 暫停按鈕容器 (徹底解決邊界裁剪問題) ---------------- */
-div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]) > div:first-child {
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]) > div:first-child,
+div[data-testid="stHorizontalBlock"]:has(.live-red-slider) > div:first-child {
     display: flex !important;
     align-items: center !important;
     justify-content: center !important;
@@ -230,7 +231,9 @@ div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]) > div:firs
 }
 
 div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]) > div:first-child > div,
-div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]) > div:first-child div[data-testid="stButton"] {
+div[data-testid="stHorizontalBlock"]:has(.live-red-slider) > div:first-child > div,
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]) > div:first-child div[data-testid="stButton"],
+div[data-testid="stHorizontalBlock"]:has(.live-red-slider) > div:first-child div[data-testid="stButton"] {
     overflow: visible !important;
     margin: 0 !important;
     padding: 0 !important;
@@ -303,8 +306,9 @@ div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]) > div:firs
     pointer-events: none !important;
 }
 
-/* ---------------- 紅色滑桿 ---------------- */
-div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]) {
+/* ---------------- 紅色滑桿 (暫停時可拖動 + 播放時即時同步紅色進度條) ---------------- */
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stSlider"]),
+div[data-testid="stHorizontalBlock"]:has(.live-red-slider) {
     align-items: center !important;
 }
 
@@ -331,6 +335,38 @@ div[data-testid="stSlider"] [role="slider"] {
     width: 20px !important;
     height: 20px !important;
     box-shadow: 0 0 12px rgba(239, 68, 68, 0.8) !important;
+}
+
+.live-red-slider {
+    margin-left: 20px;
+    padding-left: 2px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    width: calc(100% - 22px);
+    box-sizing: border-box;
+}
+.live-red-slider-track {
+    position: relative;
+    width: 100%;
+    height: 8px;
+    background-color: rgba(148, 163, 184, 0.35);
+    border-radius: 4px;
+}
+.live-red-slider-fill {
+    height: 8px;
+    background-color: #ef4444;
+    border-radius: 4px;
+}
+.live-red-slider-thumb {
+    position: absolute;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background-color: #ef4444;
+    box-shadow: 0 0 12px rgba(239, 68, 68, 0.85);
 }
 
 /* 側邊數據看板 */
@@ -578,6 +614,22 @@ def render_progress(slot, f_idx: int):
     )
 
 
+def render_live_slider(slot, f_idx: int):
+    pct = (float(f_idx) / float(max(1, total_frames - 1))) * 100.0
+    pct = min(100.0, max(0.0, pct))
+    render_html_to_slot(
+        slot,
+        f'''
+        <div class="live-red-slider">
+            <div class="live-red-slider-track">
+                <div class="live-red-slider-fill" style="width: {pct:.2f}%;"></div>
+                <div class="live-red-slider-thumb" style="left: {pct:.2f}%;"></div>
+            </div>
+        </div>
+        '''
+    )
+
+
 def render_video(slot, f_idx: int):
     img_b64 = get_frame_b64(f_idx)
     render_html_to_slot(
@@ -725,9 +777,6 @@ with b5:
 progress_slot = st.empty()
 render_progress(progress_slot, st.session_state.current_frame)
 
-# 在繪製 st.slider 之前同步數值，避免 StreamlitWidgetAlreadyInstantiatedError
-st.session_state.video_slider = st.session_state.current_frame
-
 col_play, col_slider = st.columns([1.1, 15], gap="small")
 with col_play:
     if st.session_state.is_playing:
@@ -736,14 +785,20 @@ with col_play:
         st.button("▶", on_click=start_playback, key="btn_play_toggle", type="primary")
 
 with col_slider:
-    selected_f = st.slider(
-        "影片影格時間軸",
-        min_value=0,
-        max_value=total_frames - 1,
-        key="video_slider",
-        on_change=on_slider_change,
-        label_visibility="collapsed"
-    )
+    if st.session_state.is_playing:
+        selected_f = st.session_state.current_frame
+        slider_slot = st.empty()
+        render_live_slider(slider_slot, selected_f)
+    else:
+        st.session_state.video_slider = st.session_state.current_frame
+        selected_f = st.slider(
+            "影片影格時間軸",
+            min_value=0,
+            max_value=total_frames - 1,
+            key="video_slider",
+            on_change=on_slider_change,
+            label_visibility="collapsed"
+        )
 
 col_video, col_panel = st.columns([1, 1], gap="medium")
 with col_video:
@@ -755,16 +810,17 @@ with col_panel:
     render_panel(panel_slot, selected_f)
 
 
-# ---------------- 單次迴圈原地推播播放 (安全、零白屏、零雙影) ----------------
+# ---------------- 單次迴圈原地推播播放 (安全、零白屏、零雙影、進度條同步移動) ----------------
 if st.session_state.is_playing:
     while st.session_state.is_playing and st.session_state.current_frame < total_frames - 1:
         time.sleep(0.10)
         st.session_state.current_frame += 1
         cur_f = st.session_state.current_frame
         render_progress(progress_slot, cur_f)
+        render_live_slider(slider_slot, cur_f)
         render_video(video_slot, cur_f)
         render_panel(panel_slot, cur_f)
 
-    # 播到最後一幀後自動停低，並重整一次將按鈕轉返 ▶ 同更新滑桿位置
+    # 播到最後一幀後自動停低，並重整一次切回可拖動滑桿與 ▶ 按鈕
     st.session_state.is_playing = False
     st.rerun()
